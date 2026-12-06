@@ -460,7 +460,117 @@
     }).join('') + '</ul>';
   }
 
+  // Zoom 8 shows about a 100 km radius on a phone (~200 km across
+  // a ~412 px-wide map). Zoom 9 is only about 50 km.
+  var MAPS_ZOOM = 8;
+  var GEO_MAX_AGE = 5 * 60 * 1000;
+  var GEO_TIMEOUT = 4000;
+  var geoCache = null;
+  var geoDenied = false;
+  var geoPending = false;
+
+  function mapsTerm(card) {
+    var term = (card && card.getAttribute && card.getAttribute('data-term')) || '';
+    term = String(term).trim();
+    if (!term) term = cardTitle(card) || 'Christmas activities';
+    return term;
+  }
+
+  function mapsNearMeUrl(term) {
+    return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(term + ' near me');
+  }
+
+  function fmtCoord(n) {
+    return String(Math.round(Number(n) * 1e5) / 1e5);
+  }
+
+  function mapsAroundUrl(term, lat, lng) {
+    var path = encodeURIComponent(term).replace(/%20/g, '+');
+    return 'https://www.google.com/maps/search/' + path + '/@' + fmtCoord(lat) + ',' + fmtCoord(lng) + ',' + MAPS_ZOOM + 'z';
+  }
+
+  function cachedGeo() {
+    if (geoCache && (Date.now() - geoCache.at) <= GEO_MAX_AGE) return geoCache;
+    return null;
+  }
+
+  function rememberGeo(pos) {
+    if (!pos || !pos.coords) return;
+    geoCache = { lat: pos.coords.latitude, lng: pos.coords.longitude, at: Date.now() };
+    geoDenied = false;
+  }
+
+  function prefetchGeo() {
+    if (geoDenied || cachedGeo() || geoPending) return;
+    if (!navigator.geolocation || !navigator.geolocation.getCurrentPosition) {
+      geoDenied = true;
+      return;
+    }
+    geoPending = true;
+    navigator.geolocation.getCurrentPosition(
+      function (pos) {
+        rememberGeo(pos);
+        geoPending = false;
+      },
+      function (err) {
+        geoPending = false;
+        if (err && err.code === 1) geoDenied = true;
+      },
+      { enableHighAccuracy: false, maximumAge: GEO_MAX_AGE, timeout: GEO_TIMEOUT }
+    );
+  }
+
+  function openExternal(url) {
+    var win = null;
+    try { win = window.open(url, '_blank'); } catch (err) {}
+    if (!win) {
+      try { window.location.assign(url); } catch (err2) {}
+    }
+    return win;
+  }
+
+  function openMapsNearUs(card) {
+    var term = mapsTerm(card);
+    var pos = cachedGeo();
+    if (pos) {
+      openExternal(mapsAroundUrl(term, pos.lat, pos.lng));
+      return;
+    }
+    var fallback = mapsNearMeUrl(term);
+    if (geoDenied || !navigator.geolocation || !navigator.geolocation.getCurrentPosition) {
+      openExternal(fallback);
+      return;
+    }
+    // Open in this tap so iOS Safari does not block the popup, then
+    // point the window at the centred 100 km view once we have a fix.
+    var win = openExternal(fallback);
+    var settled = false;
+    function finish(url) {
+      if (settled) return;
+      settled = true;
+      if (!url || url === fallback) return;
+      try {
+        if (win && !win.closed) win.location.replace(url);
+        else if (!win) window.location.assign(url);
+      } catch (err) {}
+    }
+    navigator.geolocation.getCurrentPosition(
+      function (p) {
+        rememberGeo(p);
+        geoPending = false;
+        finish(mapsAroundUrl(term, p.coords.latitude, p.coords.longitude));
+      },
+      function (err) {
+        geoPending = false;
+        if (err && err.code === 1) geoDenied = true;
+        finish(fallback);
+      },
+      { enableHighAccuracy: false, maximumAge: GEO_MAX_AGE, timeout: GEO_TIMEOUT }
+    );
+  }
+
   function open(card) {
+
     close();
     var title = cardTitle(card);
     var em = cardEmoji(card);
@@ -519,10 +629,10 @@
         if (act === 'plan') addToPlans(currentMeta.title, currentMeta.cat);
         if (act === 'done') markDidIt(actBtn);
         if (act === 'map') {
-          var mapCard = currentMeta.card;
+          // Open Maps in the same tap. A synthetic card.click() plus
+          // location.assign() is ignored in iOS standalone PWAs.
+          openMapsNearUs(currentMeta.card);
           close();
-          edBypass = true;
-          try { mapCard.click(); } finally { edBypass = false; }
         }
       }
     });
@@ -531,6 +641,7 @@
     openEl = bd;
     document.addEventListener('keydown', onKey, true);
     bd.querySelector('.ed-close').focus();
+    if (isExploreDiscoverCard(card)) prefetchGeo();
   }
 
   function toast(msg) {
